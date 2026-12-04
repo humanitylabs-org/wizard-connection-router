@@ -2,9 +2,10 @@
 wizard: 0.2
 id: wizard-connection-router
 name: Connection Router
+short_name: Router
 type: service
 category: system
-version: 0.1.8
+version: 0.1.9
 summary: Connect installed apps to their tested models and services, with explicit owner-approved replacements.
 license: MIT
 source: https://github.com/humanitylabs-org/wizard-connection-router
