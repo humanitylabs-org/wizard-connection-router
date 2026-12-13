@@ -736,11 +736,52 @@ class Server(ThreadingHTTPServer):
         super().__init__(address, Handler)
 
 
+LOOPBACK_BINDS = {"127.0.0.1", "localhost", "::1"}
+
+
+def interface_ipv4(name: str) -> str | None:
+    """IPv4 address of a network interface in this network namespace, or None when it has none."""
+    import fcntl
+    import socket
+    import struct
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            packed = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))  # SIOCGIFADDR
+    except OSError:
+        return None
+    return socket.inet_ntoa(packed[20:24])
+
+
+def listen_addresses(environ=os.environ, lookup=interface_ipv4) -> list[str]:
+    """Where the router listens. A router bound to loopback only (host-networked boxes) also listens on the Docker
+    bridge gateway, the address apps reach as host.docker.internal (host-gateway). Only the host and its containers
+    can reach that address, which a bridge-networked router already serves, so nothing outside the box gains access.
+    WIZARD_ROUTER_BRIDGE_BIND=off keeps loopback only; another value names the interface (default docker0)."""
+    bind = environ.get("WIZARD_ROUTER_BIND", "0.0.0.0")
+    addresses = [bind]
+    bridge = environ.get("WIZARD_ROUTER_BRIDGE_BIND", "docker0").strip()
+    if bind in LOOPBACK_BINDS and bridge and bridge.lower() != "off":
+        gateway = lookup(bridge)
+        if gateway and gateway != bind:
+            addresses.append(gateway)
+    return addresses
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     router = Router(os.environ["WIZARD_APPS_JSON"], os.environ.get("WIZARD_ROUTER_DATA_DIR", "/data"),
                     os.environ.get("WIZARD_GRANTS_FILE"))
-    with Server((os.environ.get("WIZARD_ROUTER_BIND", "0.0.0.0"), int(os.environ.get("WIZARD_ROUTER_PORT", "8802"))), router) as server:
+    port = int(os.environ.get("WIZARD_ROUTER_PORT", "8802"))
+    first, *extra = listen_addresses()
+    with Server((first, port), router) as server:
+        for address in extra:
+            try:
+                bridge_server = Server((address, port), router)
+            except OSError as exc:
+                logging.warning("router: cannot also listen on %s:%s for apps on the Docker bridge: %s", address, port, exc)
+                continue
+            threading.Thread(target=bridge_server.serve_forever, name=f"router-{address}", daemon=True).start()
+            logging.info("router: also listening on %s:%s for apps on the Docker bridge (host.docker.internal)", address, port)
         server.serve_forever()
 
 # ---- wizard.app-switches/1 ------------------------------------------------------------------------------------------
