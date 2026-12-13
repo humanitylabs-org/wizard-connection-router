@@ -70,6 +70,14 @@ class FakeProvider:
                         del done["model"]
                     self.wfile.write(("data: " + json.dumps(done) + "\n\n").encode())
                     return
+                if self.path == "/api/realtime/calls":
+                    if fixture.infer_status != 200:
+                        return self.respond(fixture.infer_status, {})
+                    if fixture.mode == "malformed":
+                        return self.respond(201, {"call_id": "rtc_fake"})
+                    # Extra upstream fields must never reach the calling app.
+                    return self.respond(201, {"sdp": "v=0\r\no=answer\r\n", "call_id": "rtc_fake",
+                                              "client_secret": "ek_fake", "upstream": "openai"})
                 return self.respond(200, {"method": self.command, "path": self.path, "body": body.decode(),
                                           "grant": self.headers.get("X-Wizard-Grant"),
                                           "authorization": self.headers.get("Authorization")})

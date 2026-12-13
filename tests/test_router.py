@@ -83,6 +83,74 @@ class RouterTests(unittest.TestCase):
         return self.request("/v1/owner/approve", {"app": "reader", "feature": "ask", "provider": provider,
                                                 "model": selected, "scope": scope}, owner=True)
 
+    def realtime_setup(self, abilities=("realtime_voice",), model_abilities=("realtime_voice",)):
+        self.chatgpt.models = [model("gpt-realtime", abilities=list(model_abilities))]
+        self.app["requires"]["models"]["talk"] = {"tier": "standard", "tested_on": "gpt-realtime", "abilities": list(abilities)}
+        self.write_apps([self.chatgpt.app()])
+
+    def realtime(self, body=None, feature="talk"):
+        offer = {"sdp": "v=0\r\no=offer\r\n", "session": {"type": "realtime", "model": "app-picked", "instructions": "Speak Thai."}}
+        return self.request(f"/v1/realtime/{feature}/calls", offer if body is None else body)
+
+    def test_realtime_need_ready_with_realtime_model(self):
+        self.realtime_setup()
+        status, data = self.request("/v1/needs")
+        self.assertEqual(status, 200)
+        talk = next(m for m in data["models"] if m["feature"] == "talk")
+        self.assertEqual((talk["status"], talk["route"]["provider"], talk["route"]["model"]), ("ready", "chatgpt", "gpt-realtime"))
+
+    def test_realtime_call_forwards_routed_model_and_returns_only_answer(self):
+        self.realtime_setup()
+        self.write_grants(False, [{"from": "reader", "sha256": hashlib.sha256(b"default-fixture").hexdigest()}],
+                          {"chatgpt": "router-to-chatgpt"})
+        status, data = self.realtime()
+        self.assertEqual(status, 201, data)
+        self.assertEqual(data, {"sdp": "v=0\r\no=answer\r\n", "call_id": "rtc_fake", "model": "gpt-realtime"})
+        sent = next(r for r in self.chatgpt.requests if r["path"] == "/api/realtime/calls")
+        body = json.loads(sent["body"])
+        self.assertEqual(set(body), {"model", "sdp", "session"})
+        self.assertEqual(body["model"], "gpt-realtime")
+        self.assertEqual(body["session"], {"type": "realtime", "model": "gpt-realtime", "instructions": "Speak Thai."})
+        self.assertEqual(sent["headers"].get("X-Wizard-Grant"), "router-to-chatgpt")
+        self.assertNotIn("X-Wizard-App", sent["headers"])
+
+    def test_realtime_refused_without_declared_ability(self):
+        self.realtime_setup(abilities=(), model_abilities=("realtime_voice",))
+        status, data = self.realtime()
+        self.assertEqual((status, data["code"]), (400, "blocked"))
+        self.assertIn("fix_url", data)
+        self.assertFalse(any(r["path"] == "/api/realtime/calls" for r in self.chatgpt.requests))
+
+    def test_realtime_need_unmet_by_text_only_model(self):
+        self.realtime_setup(model_abilities=())
+        self.assertNotEqual(next(m for m in self.request("/v1/needs")[1]["models"] if m["feature"] == "talk")["status"], "ready")
+        self.assertNotEqual(self.realtime()[0], 201)
+        self.assertFalse(any(r["path"] == "/api/realtime/calls" for r in self.chatgpt.requests))
+
+    def test_realtime_rejects_bad_bodies(self):
+        self.realtime_setup()
+        session = {"type": "realtime"}
+        for body in ({"sdp": "v=0\r\n", "session": session, "model": "gpt-4o"},
+                     {"sdp": "v=0\r\n", "session": session, "provider": "claude"},
+                     {"sdp": "v=0\r\n"}, {"session": session},
+                     {"sdp": "not an offer", "session": session},
+                     {"sdp": "v=0" + "x" * 60000, "session": session},
+                     {"sdp": "v=0\r\n", "session": "realtime"}):
+            with self.subTest(body=sorted(body)):
+                status, data = self.realtime(body)
+                self.assertEqual((status, data["code"]), (400, "blocked"))
+        self.assertFalse(any(r["path"] == "/api/realtime/calls" for r in self.chatgpt.requests))
+
+    def test_realtime_unknown_feature_and_provider_failures(self):
+        self.realtime_setup()
+        self.assertEqual(self.realtime(feature="nope")[0], 404)
+        self.chatgpt.mode = "malformed"
+        status, data = self.realtime()
+        self.assertEqual((status, data["code"]), (502, "provider_error"))
+        self.assertEqual(set(data), {"type", "code", "message", "fix_url"})
+        self.chatgpt.mode, self.chatgpt.infer_status = "normal", 429
+        self.assertEqual(self.realtime()[1]["code"], "limit")
+
     def test_claude_only_exact_match_and_provenance(self):
         self.assertEqual(self.needs()["status"], "ready")
         status, events = self.infer()

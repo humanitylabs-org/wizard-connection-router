@@ -26,6 +26,8 @@ CODES = {"signed_out", "expired", "limit", "unreachable", "provider_error", "nee
 FIX = "/wizard-os-home/?open=wizard-connection-router"
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 MAX_BODY = 1024 * 1024
+MAX_SDP = 60000
+REALTIME = "realtime_voice"
 LOG = logging.getLogger("router")
 
 
@@ -461,36 +463,54 @@ class Router:
             return {"routes": list(self.state["routes"].values()), "services": dict(self.state["services"]),
                     "provider_order": list(self.state["provider_order"])}
 
+    def resolve(self, app, feature, override=None):
+        """The routed provider/model for one call: saved route, exact match or a one-run approval. Caller holds the lock."""
+        _, _, req, providers = self.context(app)
+        need = req.get("models", {}).get(feature)
+        if need is None:
+            raise Fault("blocked", "Unknown feature.", status=404)
+        if override:
+            entry = self.overrides.get(override)
+            if not entry or entry["expires"] <= time.monotonic() or entry["route"]["app"] != app or entry["route"]["feature"] != feature or entry["need"] != need:
+                raise Fault("blocked", "Invalid or expired one-run approval.", status=403)
+            del self.overrides[override]  # One admission, including failed provider calls.
+            route = entry["route"]
+        else:
+            info = self.model_need(app, feature, need, providers)
+            if info["status"] != "ready":
+                if info.get("error"):
+                    err = info["error"]
+                    raise Fault(err["code"], err["message"], err["fix_url"])
+                raise Fault(info["status"], "Owner action is required before this feature can run.")
+            route = dict(info["route"])
+        p, model = self.check_route(route, need, providers)
+        return need, route, p, model
+
     def prepare_run(self, app, feature, body, override=None):
         allowed = {"system", "messages", "max_tokens", "stream", "abilities"}
         if set(body) - allowed or not isinstance(body.get("messages"), list) or not strings(body.get("abilities", [])):
             raise Fault("blocked", "Invalid run body; model and provider are router-owned.", status=400)
         with self.lock:
-            _, _, req, providers = self.context(app)
-            need = req.get("models", {}).get(feature)
-            if need is None:
-                raise Fault("blocked", "Unknown feature.", status=404)
-            if override:
-                entry = self.overrides.get(override)
-                if not entry or entry["expires"] <= time.monotonic() or entry["route"]["app"] != app or entry["route"]["feature"] != feature or entry["need"] != need:
-                    raise Fault("blocked", "Invalid or expired one-run approval.", status=403)
-                del self.overrides[override]  # One admission, including failed provider calls.
-                route = entry["route"]
-            else:
-                info = self.model_need(app, feature, need, providers)
-                if info["status"] != "ready":
-                    if info.get("error"):
-                        err = info["error"]
-                        raise Fault(err["code"], err["message"], err["fix_url"])
-                    raise Fault(info["status"], "Owner action is required before this feature can run.")
-                route = dict(info["route"])
-            p, model = self.check_route(route, need, providers)
+            need, route, p, model = self.resolve(app, feature, override)
             abilities = body.get("abilities", need.get("abilities", []))
             if not set(abilities) <= set(need.get("abilities", [])) or not set(abilities) <= set(model.get("abilities", [])):
                 raise Fault("blocked", "Undeclared or unsupported abilities.", status=400)
             payload = {**body, "model": route["model"], "stream": True, "abilities": abilities}
             headers = {"Content-Type": "application/json", **self.outgoing(p["app"]["id"], "ai-connection")}
             return Request(endpoint(p["app"]) + "/api/infer", data=json.dumps(payload).encode(), headers=headers), route, model, fix_for(p["app"])
+
+    def prepare_realtime(self, app, feature, body, override=None):
+        """Realtime voice call setup: the app's SDP offer and session go to the routed provider's /api/realtime/calls."""
+        sdp, session = body.get("sdp"), body.get("session")
+        if set(body) != {"sdp", "session"} or not isinstance(sdp, str) or not sdp.startswith("v=0") or len(sdp) > MAX_SDP or not isinstance(session, dict):
+            raise Fault("blocked", "Invalid realtime body: send only sdp (an SDP offer) and session; model and provider are router-owned.", status=400)
+        with self.lock:
+            need, route, p, model = self.resolve(app, feature, override)
+            if REALTIME not in need.get("abilities", []) or REALTIME not in model.get("abilities", []):
+                raise Fault("blocked", "This feature does not declare realtime_voice, or its routed model does not support it.", status=400)
+            payload = {"model": route["model"], "sdp": sdp, "session": {**session, "model": route["model"]}}
+            headers = {"Content-Type": "application/json", **self.outgoing(p["app"]["id"], "ai-connection")}
+            return Request(endpoint(p["app"]) + "/api/realtime/calls", data=json.dumps(payload).encode(), headers=headers), route, fix_for(p["app"])
 
     def service(self, app, slot, path):
         decoded = unquote(path)
@@ -639,6 +659,9 @@ class Handler(BaseHTTPRequestHandler):
         if match and self.command == "POST":
             prepared = self.router.prepare_run(app, match[1], self.json_body(), self.headers.get("X-Wizard-Override"))
             return self.infer(*prepared)
+        match = re.fullmatch(r"/v1/realtime/([a-z0-9-]+)/calls", path)
+        if match and self.command == "POST":
+            return self.realtime(*self.router.prepare_realtime(app, match[1], self.json_body(), self.headers.get("X-Wizard-Override")))
         match = re.match(r"/v1/services/([a-z0-9-]+)/(.*)", self.path)
         if match:
             return self.proxy(*self.router.service(app, match[1], match[2]))
@@ -685,6 +708,26 @@ class Handler(BaseHTTPRequestHandler):
             self.sse(Fault("unreachable", "Provider connection failed.", fix).payload())
         except (ValueError, TypeError, UnicodeError):
             self.sse(Fault("provider_error", "Malformed provider stream.", fix).payload())
+
+    def realtime(self, request, route, fix):
+        # Never log SDP or session bodies; return only the answer SDP, call id and routed model.
+        try:
+            with HTTP.open(request, timeout=self.router.timeout) as response:
+                raw = response.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                raise ValueError()
+            answer = json.loads(raw)
+            if not isinstance(answer, dict) or not isinstance(answer.get("sdp"), str) or not answer["sdp"].startswith("v=0") or not isinstance(answer.get("call_id"), str) or not answer["call_id"]:
+                raise ValueError()
+        except HTTPError as e:
+            code = {401: "signed_out", 403: "expired", 429: "limit"}.get(e.code, "provider_error")
+            e.close()
+            raise Fault(code, "Provider rejected the realtime call.", fix, 502) from None
+        except (URLError, OSError):
+            raise Fault("unreachable", "Provider connection failed.", fix, 502) from None
+        except (ValueError, TypeError, UnicodeError):
+            raise Fault("provider_error", "Malformed provider realtime answer.", fix, 502) from None
+        self.send_json(201, {"sdp": answer["sdp"], "call_id": answer["call_id"], "model": route["model"]})
 
     def proxy(self, url, headers, fix):
         body = self.body()
