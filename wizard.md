@@ -5,7 +5,7 @@ name: Connection Router
 short_name: Router
 type: service
 category: system
-version: 0.1.11
+version: 0.1.12
 summary: Connect installed apps to their tested models and services, with explicit owner-approved replacements.
 license: MIT
 source: https://github.com/humanitylabs-org/wizard-connection-router
