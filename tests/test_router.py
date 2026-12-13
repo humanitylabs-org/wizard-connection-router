@@ -127,6 +127,17 @@ class RouterTests(unittest.TestCase):
         self.assertNotEqual(self.realtime()[0], 201)
         self.assertFalse(any(r["path"] == "/api/realtime/calls" for r in self.chatgpt.requests))
 
+    def test_text_need_never_routes_to_realtime_model(self):
+        # Listed first, same tier and abilities: still never offered or approved for a text need.
+        self.chatgpt.models = [model("gpt-realtime", abilities=["realtime_voice", "web_search"]),
+                               model("gpt-standard", abilities=["web_search"])]
+        self.write_apps([self.chatgpt.app()])
+        self.assertEqual(self.needs()["offered"]["model"], "gpt-standard")
+        self.assertNotEqual(self.approve(selected="gpt-realtime")[0], 200)
+        self.chatgpt.models = [model("gpt-realtime", abilities=["realtime_voice", "web_search"])]
+        self.write_apps([self.chatgpt.app()])
+        self.assertNotIn("offered", self.needs())
+
     def test_realtime_rejects_bad_bodies(self):
         self.realtime_setup()
         session = {"type": "realtime"}

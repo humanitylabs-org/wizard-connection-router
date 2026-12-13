@@ -314,9 +314,13 @@ class Router:
         return result
 
     def eligible(self, need, p, model):
+        # A realtime voice model answers only voice calls: a need without realtime_voice (text inference) never
+        # routes to one, because its provider's /api/infer refuses voice models.
+        voice = REALTIME in model.get("abilities", [])
         return (p["status"] == "connected" and
                 (not need.get("private_data") or p["app"].get("private") is True) and
-                set(need.get("abilities", [])) <= set(model.get("abilities", [])))
+                set(need.get("abilities", [])) <= set(model.get("abilities", [])) and
+                voice == (REALTIME in need.get("abilities", [])))
 
     def candidates(self, need, providers):
         order = self.state["provider_order"]
@@ -505,6 +509,9 @@ class Router:
         if set(body) != {"sdp", "session"} or not isinstance(sdp, str) or not sdp.startswith("v=0") or len(sdp) > MAX_SDP or not isinstance(session, dict):
             raise Fault("blocked", "Invalid realtime body: send only sdp (an SDP offer) and session; model and provider are router-owned.", status=400)
         with self.lock:
+            declared = self.context(app)[2].get("models", {}).get(feature)
+            if declared is not None and REALTIME not in declared.get("abilities", []):
+                raise Fault("blocked", "This feature does not declare realtime_voice, or its routed model does not support it.", status=400)
             need, route, p, model = self.resolve(app, feature, override)
             if REALTIME not in need.get("abilities", []) or REALTIME not in model.get("abilities", []):
                 raise Fault("blocked", "This feature does not declare realtime_voice, or its routed model does not support it.", status=400)
