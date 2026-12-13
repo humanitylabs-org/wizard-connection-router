@@ -10,6 +10,9 @@ description: Use to inspect installed app model and service readiness through th
    `connection_needs`). Never impersonate an app or invent an approval.
 3. Run `POST /v1/models/<feature>/run` with only system, messages,
    max_tokens, stream and declared abilities. Never specify a provider/model.
+   For spoken conversation, an app whose feature declares `realtime_voice` sends
+   only `sdp` and `session` to `POST /v1/realtime/<feature>/calls` and receives
+   the answer `sdp`, `call_id` and routed `model`.
 4. Treat streamed text as provisional. Admit an answer only after the router's
    validated `done`, displaying provider, model, tier, tested_on, chosen and usage.
    Discard provisional output after an error, disconnect, or missing done.

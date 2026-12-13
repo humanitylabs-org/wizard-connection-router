@@ -67,6 +67,7 @@ file fails closed. Omitting `WIZARD_GRANTS_FILE` means report-only development m
 |---|---|
 | `GET /v1/needs` | Calling app's `models`, `services`, and unchanged `agent_binding`; each need has ready / needs_owner / blocked and `fix_url`. |
 | `POST /v1/models/<feature>/run` | Body: `system`, `messages`, `max_tokens`, `stream`, `abilities`. Provider/model are router-owned; unknown fields are rejected. SSE is always used in this slice. |
+| `POST /v1/realtime/<feature>/calls` | Realtime voice call setup (WebRTC). Body: exactly `sdp` (the browser's SDP offer, starts `v=0`, at most 60000 characters) and `session` (the OpenAI realtime session object built by the app server). The feature must declare `realtime_voice` in its abilities and its routed model must list it. Routing is the same as `/run`; `session.model` is overwritten with the routed model. Answer (201): only `{"sdp", "call_id", "model"}`. |
 | `ANY /v1/services/<slot>/<path>` | Standard HTTP methods, path/query/body forwarded to the selected slot app. Does not forward caller grants, authorization or cookies. Uses the router's outgoing grant. |
 | `POST /mcp` | Stateless streamable-HTTP MCP with the read-only `connection_needs` tool; no approval or inference tool. |
 
@@ -76,6 +77,15 @@ inference. Every model needs an id, label, valid tier and abilities list. Provid
 requests never use environment HTTP proxies or follow redirects. Only
 `POST /api/infer` receives the app's prompt; no agent, memory, persona or tools are
 added. Abilities must be declared by the app and supported by the selected model.
+
+Realtime voice uses the same routing table, approvals, `swap`, privacy and
+`X-Wizard-Override` rules as `/run`. The router forwards
+`POST /api/realtime/calls` with `{"model", "sdp", "session"}` and the router's
+outgoing grant to the routed provider, which answers `{"sdp", "call_id"}`. The app
+receives only the answer SDP, the call id and the routed model; no other upstream
+field or header is passed through. The audio itself flows browser to provider over
+WebRTC; the router never sees it, holds no credential and never logs SDP or session
+bodies. A malformed or failed provider answer is a JSON error (`502`).
 
 The provider's SSE `delta` / `text` events are passed through as provisional text.
 A final `done` must report **exactly the routed model**; missing, unknown or
@@ -190,7 +200,7 @@ No privileged mounts, runtime sockets or provider login volumes are requested.
 
 Tests cover four-box discovery, exact pin/abilities/privacy, approval persistence,
 run-only/concurrent consumption, grants/revocation, runtime failures/no failover,
-unknown effective models, live SSE flushing, malformed registries/streams, owner
+unknown effective models, realtime voice call setup, live SSE flushing, malformed registries/streams, owner
 header refusal, service forwarding/bypass refusal, MCP, atomic failure and the
 registry projection helper. Hosted CI also builds and smoke-tests the image before
 publication. These fixtures do not claim signed-in owner inference, shell approval
