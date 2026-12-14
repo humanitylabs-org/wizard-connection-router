@@ -361,7 +361,7 @@ class Router:
     def on_box(providers, pid):
         """True only when the registry marks this provider app `local: true` (its models run on the box).
 
-        DECISIONS #118: a route to any other provider sends the feature's data to a cloud service, so only the
+        DECISIONS no. 118: a route to any other provider sends the feature's data to a cloud service, so only the
         owner's own approval may set it; the router never records one by itself."""
         p = providers.get(pid)
         return bool(p) and p["app"].get("local") is True
@@ -374,7 +374,7 @@ class Router:
             route = None
             self.save()
         if route and route["chosen"] == "match" and not self.on_box(providers, route["provider"]):
-            # Written silently by an older router (DECISIONS #118): never counts as the owner's choice. Ask again.
+            # Written silently by an older router (DECISIONS no. 118): never counts as the owner's choice. Ask again.
             del self.state["routes"][key]
             route = None
             self.save()
