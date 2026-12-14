@@ -357,6 +357,15 @@ class Router:
         declared(apps[app])
         return data, apps, apps[app].get("requires", {}), self.providers(apps)
 
+    @staticmethod
+    def on_box(providers, pid):
+        """True only when the registry marks this provider app `local: true` (its models run on the box).
+
+        DECISIONS no. 118: a route to any other provider sends the feature's data to a cloud service, so only the
+        owner's own approval may set it; the router never records one by itself."""
+        p = providers.get(pid)
+        return bool(p) and p["app"].get("local") is True
+
     def model_need(self, app, feature, need, providers):
         key = app + "/" + feature
         route = self.state["routes"].get(key)
@@ -364,8 +373,14 @@ class Router:
             del self.state["routes"][key]
             route = None
             self.save()
+        if route and route["chosen"] == "match" and not self.on_box(providers, route["provider"]):
+            # Written silently by an older router (DECISIONS no. 118): never counts as the owner's choice. Ask again.
+            del self.state["routes"][key]
+            route = None
+            self.save()
+        options = self.candidates(need, providers) if route is None else []
         if route is None:
-            match = next(((pid, m) for pid, m in self.candidates(need, providers) if m["id"] == need["tested_on"]), None)
+            match = next(((pid, m) for pid, m in options if m["id"] == need["tested_on"] and self.on_box(providers, pid)), None)
             if match:
                 route = self.record(app, feature, need, match[0], match[1]["id"], "match")
                 self.state["routes"][key] = route
@@ -379,13 +394,16 @@ class Router:
                 info.update(status="blocked", error=e.payload(), fix_url=e.fix_url)
         else:
             strict = need.get("swap", "ask") == "never"
-            info["status"] = "blocked" if strict else "needs_owner"
-            options = self.candidates(need, providers)
-            if options and not strict:
-                pid, m = options[0]
+            # The tested model first (only the owner may send data to its cloud provider), else today's best swap.
+            tested = [(pid, m) for pid, m in options if m["id"] == need["tested_on"]]
+            offer = (tested or ([] if strict else options))[:1]
+            info["status"] = "needs_owner" if offer or not strict else "blocked"
+            if offer:
+                pid, m = offer[0]
                 info["offered"] = {"provider": pid, "model": m["id"], "tier": m["tier"],
                                    "standing_in": m["tier"] != need["tier"],
-                                   "warning": "Results may differ from what the developer tested."}
+                                   "warning": "Results may differ from what the developer tested." if not tested else
+                                   "This sends the feature's data to " + str(providers[pid]["app"].get("name") or pid)[:80] + ", outside this box."}
         return info
 
     def service_need(self, app, need, data, apps):
@@ -468,7 +486,7 @@ class Router:
                     "provider_order": list(self.state["provider_order"])}
 
     def resolve(self, app, feature, override=None):
-        """The routed provider/model for one call: saved route, exact match or a one-run approval. Caller holds the lock."""
+        """The routed provider/model for one call: saved route, exact on-box match or a one-run approval. Caller holds the lock."""
         _, _, req, providers = self.context(app)
         need = req.get("models", {}).get(feature)
         if need is None:

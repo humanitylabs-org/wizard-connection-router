@@ -126,20 +126,30 @@ owner authority. No agent-facing tool can approve a swap.
 
 ## Routing and persistence
 
-1. Route an exact tested model reachable through an eligible connected provider.
+1. Route an exact tested model by itself (`chosen: match`) **only** when it is
+   reachable through an eligible connected provider whose registry entry says
+   `local: true` (its models run on the box). A route to any other provider sends
+   the feature's data to a cloud service, so only the owner's own approval sets it
+   (wizard-os DECISIONS #118): the router never records one by itself.
 2. Otherwise `swap: ask` (default) produces `needs_owner` with an offer; it does not
-   run until explicit approval. Prefer the requested tier, then the strongest
-   available tier. Within a tier use owner provider order, then stable app/model
-   ids. A different-tier offer is explicitly marked `standing_in`; actual model
-   tier remains in completion provenance.
-3. `swap: never` has no offer and blocks until its tested model is connected.
+   run until explicit approval. The offer is the tested model when an eligible
+   provider has it (a cloud provider included), else the best candidate: prefer
+   the requested tier, then the strongest available tier. Within a tier use owner
+   provider order, then stable app/model ids. A different-tier offer is explicitly
+   marked `standing_in`; actual model tier remains in completion provenance.
+3. `swap: never` is `needs_owner` offering only its tested model, and `blocked`
+   with no offer until its tested model is connected.
 4. `private_data: true` only allows provider apps marked `private: true` in the
    owner-controlled registry. Approval never bypasses privacy or abilities.
 5. Once selected, nothing automatically switches provider/model, including when
    a preferred provider reconnects. A `tested_on` change invalidates only that
    feature and redoes matching. Other declaration changes are revalidated at run
-   time. Changing an existing match by hand records `owner-pick`; substituting
-   for an unavailable tested model records `owner-swap`.
+   time. Approving the tested model, or changing an existing match by hand,
+   records `owner-pick`; substituting for an unavailable tested model records
+   `owner-swap`.
+6. A saved `match` route to a provider that is not `local: true` (written
+   silently by router 0.1.12 and older) is never used: it is dropped from
+   `routes.json` and the feature asks the owner again.
 
 `$WIZARD_ROUTER_DATA_DIR/routes.json` contains schema 1, `routes` keyed by
 `app/feature`, `services`, and `provider_order`. Route entries contain exactly
@@ -162,6 +172,9 @@ This slice makes the following explicit, locally tested choices:
 - **Identity before grants land:** unknown/missing grants log a constant warning
   and may use `X-Wizard-App` only while `enforce: false`; known grants always win.
   With `enforce: true`, an unknown grant gets 403 regardless of identity hints.
+- **On-box marker:** registry app `local: true` (exactly `true`) is owner-controlled
+  and says the provider's models run on the box; only such a provider gets a route
+  without the owner's approval. Anything else counts as a cloud provider.
 - **Private marker:** registry app `private: true` is owner-controlled. Never trust
   a provider's self-asserted privacy flag. Reconcile with the final PR #49 shape
   before shipping real private-data traffic.
@@ -175,8 +188,8 @@ This slice makes the following explicit, locally tested choices:
   atomic write transaction: it copies only contract fields into top-level
   `routes`, without tokens or routes for uninstalled consumers. Actual App Manager
   wiring is not in this repo and is still required for automatic mirroring.
-- **Read/install timing:** `/v1/needs` lazily resolves/persists matches; first run
-  does the same if discovery wasn't requested. Shell should call needs at install.
+- **Read/install timing:** `/v1/needs` lazily resolves/persists on-box matches; first
+  run does the same if discovery wasn't requested. Shell should call needs at install.
   Owner routes list only already resolved choices; pending needs come from needs.
 - **One-off API / SSE:** single-use override header and five-minute lifetime are
   slice-local proposed transport details. `stream: false` still yields SSE, since

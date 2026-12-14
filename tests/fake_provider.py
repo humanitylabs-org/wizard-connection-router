@@ -95,9 +95,12 @@ class FakeProvider:
         self.server.server_close()
         self.thread.join()
 
-    def app(self, private=False):
-        return {"id": self.name, "status": "running", "provides": ["ai-connection"],
-                "private": private, "view": {"upstream": self.url + "/"}}
+    def app(self, private=False, local=None):
+        app = {"id": self.name, "status": "running", "provides": ["ai-connection"],
+               "private": private, "view": {"upstream": self.url + "/"}}
+        if local is not None:
+            app["local"] = local  # registry `local: true`: the provider's models run on the box
+        return app
 
 
 def model(ident, tier="standard", abilities=None):

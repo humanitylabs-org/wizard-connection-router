@@ -79,9 +79,15 @@ class RouterTests(unittest.TestCase):
     def infer(self, headers=None, body=None):
         return self.request("/v1/models/ask/run", body or {"messages": [{"role": "user", "content": "question"}]}, headers=headers)
 
-    def approve(self, provider="chatgpt", selected="gpt-standard", scope="install"):
-        return self.request("/v1/owner/approve", {"app": "reader", "feature": "ask", "provider": provider,
+    def approve(self, provider="chatgpt", selected="gpt-standard", scope="install", feature="ask"):
+        return self.request("/v1/owner/approve", {"app": "reader", "feature": feature, "provider": provider,
                                                 "model": selected, "scope": scope}, owner=True)
+
+    def pick(self, provider="claude", selected="claude-sonnet", feature="ask"):
+        """The owner's own install-scope approval: the only way a feature gets a cloud route (DECISIONS #118)."""
+        status, data = self.approve(provider, selected, feature=feature)
+        self.assertEqual(status, 200, data)
+        return data
 
     def realtime_setup(self, abilities=("realtime_voice",), model_abilities=("realtime_voice",)):
         self.chatgpt.models = [model("gpt-realtime", abilities=list(model_abilities))]
@@ -94,6 +100,7 @@ class RouterTests(unittest.TestCase):
 
     def test_realtime_need_ready_with_realtime_model(self):
         self.realtime_setup()
+        self.pick("chatgpt", "gpt-realtime", feature="talk")
         status, data = self.request("/v1/needs")
         self.assertEqual(status, 200)
         talk = next(m for m in data["models"] if m["feature"] == "talk")
@@ -103,6 +110,7 @@ class RouterTests(unittest.TestCase):
         self.realtime_setup()
         self.write_grants(False, [{"from": "reader", "sha256": hashlib.sha256(b"default-fixture").hexdigest()}],
                           {"chatgpt": "router-to-chatgpt"})
+        self.pick("chatgpt", "gpt-realtime", feature="talk")
         status, data = self.realtime()
         self.assertEqual(status, 201, data)
         self.assertEqual(data, {"sdp": "v=0\r\no=answer\r\n", "call_id": "rtc_fake", "model": "gpt-realtime"})
@@ -154,6 +162,7 @@ class RouterTests(unittest.TestCase):
 
     def test_realtime_unknown_feature_and_provider_failures(self):
         self.realtime_setup()
+        self.pick("chatgpt", "gpt-realtime", feature="talk")
         self.assertEqual(self.realtime(feature="nope")[0], 404)
         self.chatgpt.mode = "malformed"
         status, data = self.realtime()
@@ -162,12 +171,15 @@ class RouterTests(unittest.TestCase):
         self.chatgpt.mode, self.chatgpt.infer_status = "normal", 429
         self.assertEqual(self.realtime()[1]["code"], "limit")
 
-    def test_claude_only_exact_match_and_provenance(self):
+    def test_claude_only_owner_pick_and_provenance(self):
+        # Before #1617 a reachable tested cloud model was routed silently (chosen "match"); now the owner picks it.
+        self.assertEqual(self.needs()["status"], "needs_owner")
+        self.assertEqual(self.pick()["route"]["chosen"], "owner-pick")
         self.assertEqual(self.needs()["status"], "ready")
         status, events = self.infer()
         self.assertEqual(status, 200)
         self.assertEqual(events[-1], {"type": "done", "provider": "claude", "model": "claude-sonnet",
-                                      "tier": "standard", "tested_on": "claude-sonnet", "chosen": "match",
+                                      "tier": "standard", "tested_on": "claude-sonnet", "chosen": "owner-pick",
                                       "usage": {"input": 3, "output": 1}})
         sent = json.loads(self.claude.requests[-1]["body"])
         self.assertEqual(sent["abilities"], ["web_search"])
@@ -184,6 +196,9 @@ class RouterTests(unittest.TestCase):
     def test_both_exact_tested_model_beats_provider_order(self):
         self.write_apps([self.chatgpt.app(), self.claude.app()])
         self.request("/v1/owner/provider-order", {"providers": ["chatgpt", "claude"]}, owner=True)
+        need = self.needs()
+        self.assertEqual((need["status"], need["route"], need["offered"]["provider"]), ("needs_owner", None, "claude"))
+        self.write_apps([self.chatgpt.app(local=True), self.claude.app(local=True)])
         self.assertEqual(self.needs()["route"]["provider"], "claude")
 
     def test_neither_box(self):
@@ -200,6 +215,9 @@ class RouterTests(unittest.TestCase):
         self.assertNotIn("offered", self.needs())
         self.assertEqual(self.approve()[0], 409)
         self.write_apps([self.chatgpt.app(), self.claude.app()])
+        need = self.needs()
+        self.assertEqual((need["status"], need["route"], need["offered"]["model"]), ("needs_owner", None, "claude-sonnet"))
+        self.pick()
         self.assertEqual(self.needs()["status"], "ready")
 
     def test_install_swap_recorded_once_reused_and_survives_restart(self):
@@ -216,7 +234,7 @@ class RouterTests(unittest.TestCase):
 
     def test_one_run_override_not_persisted_and_consumed(self):
         self.write_apps([self.claude.app(), self.chatgpt.app()])
-        self.needs()
+        self.pick()
         before = self.router.state_file.read_bytes()
         status, approval = self.approve(scope="run")
         self.assertEqual(status, 200)
@@ -245,6 +263,7 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(sorted(results), [200, 403])
 
     def test_effective_unknown_model_fails_closed(self):
+        self.pick()
         self.claude.effective_model = "unknown-model"
         status, events = self.infer()
         self.assertEqual(status, 200)
@@ -252,6 +271,7 @@ class RouterTests(unittest.TestCase):
         self.assertFalse(any(e["type"] == "done" for e in events))
 
     def test_missing_effective_model_and_bad_stream_fail_closed(self):
+        self.pick()
         for mode in ("no-model", "missing", "malformed", "oversize"):
             with self.subTest(mode=mode):
                 self.claude.mode = mode
@@ -260,6 +280,7 @@ class RouterTests(unittest.TestCase):
                 self.assertFalse(any(e["type"] == "done" for e in events))
 
     def test_sse_text_arrives_before_provider_done(self):
+        self.pick()
         self.claude.mode = "pause"
         req = Request(self.url + "/v1/models/ask/run", data=b'{"messages":[]}', headers={"X-Wizard-App": "reader"})
         with urlopen(req, timeout=2) as res:
@@ -271,7 +292,7 @@ class RouterTests(unittest.TestCase):
 
     def test_no_runtime_failover_signed_out_expired_limit(self):
         self.write_apps([self.claude.app(), self.chatgpt.app()])
-        self.needs()
+        self.pick()
         for state, code in (("not_connected", "signed_out"), ("expired", "expired"), ("error", "limit")):
             with self.subTest(state=state):
                 self.claude.status, self.claude.error = state, {"code": "limit"}
@@ -280,6 +301,7 @@ class RouterTests(unittest.TestCase):
         self.assertFalse(any(r["path"] == "/api/infer" for r in self.chatgpt.requests))
 
     def test_http_provider_errors_and_error_event(self):
+        self.pick()
         for code, expected in ((401, "signed_out"), (403, "expired"), (429, "limit"), (500, "provider_error")):
             self.claude.infer_status = code
             self.assertEqual(self.infer()[1][-1]["code"], expected)
@@ -287,7 +309,7 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.infer()[1][-1]["code"], "limit")
 
     def test_unreachable_routed_provider_does_not_switch(self):
-        self.needs()
+        self.pick()
         self.write_apps([self.chatgpt.app()])
         self.assertEqual(self.infer()[1]["code"], "unreachable")
 
@@ -314,6 +336,7 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.request("/v1/needs")[0], 503)
 
     def test_outgoing_grant_is_router_grant_not_caller(self):
+        self.pick()
         self.claude.grant = "provider-fixture"
         self.write_grants(False, outgoing={"claude": "provider-fixture"})
         self.assertEqual(self.infer({"X-Wizard-Grant": "caller-fixture"})[1][-1]["type"], "done")
@@ -342,6 +365,7 @@ class RouterTests(unittest.TestCase):
         bad = {"id": "bad", "requires": {"models": {"ask": {"tier": "unknown"}}}}
         agent = {"id": "agent-private", "urn": "agent-private:wizardapps", "commit": "c" * 40, "type": "service"}
         self.write_apps([self.claude.app()], extra=[bad, agent])
+        self.pick()
         real = Path.read_text
 
         def read_text(path, *a, **k):
@@ -376,7 +400,7 @@ class RouterTests(unittest.TestCase):
         self.claude.models[0]["abilities"] = []
         self.assertEqual(self.needs()["status"], "needs_owner")
         self.claude.models[0]["abilities"] = ["web_search"]
-        self.needs()
+        self.pick()
         self.assertEqual(self.infer(body={"messages": [], "abilities": ["shell"]})[0], 400)
         self.claude.models[0]["abilities"] = []
         self.assertEqual(self.infer()[1]["code"], "blocked")
@@ -395,11 +419,12 @@ class RouterTests(unittest.TestCase):
 
     def test_tested_on_update_invalidates_only_affected_feature(self):
         self.app["requires"]["models"]["other"] = dict(self.need)
-        self.write_apps([self.claude.app()])
+        self.write_apps([self.claude.app(local=True)])
         self.needs()
+        self.assertEqual(len(self.router.routes()["routes"]), 2)
         original = self.router.routes()["routes"]
         self.need["tested_on"] = "new-model"
-        self.write_apps([self.claude.app()])
+        self.write_apps([self.claude.app(local=True)])
         self.assertEqual(self.needs()["status"], "needs_owner")
         remaining = self.router.routes()["routes"]
         self.assertEqual(remaining, [r for r in original if r["feature"] == "other"])
@@ -465,6 +490,7 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.approve("claude", "claude-sonnet")[0], 409)
 
     def test_atomic_state_has_no_temporary_files_or_tokens(self):
+        self.pick()
         self.needs()
         self.assertEqual(sorted(p.name for p in self.router.state_file.parent.iterdir()), ["routes.json"])
         state = json.loads(self.router.state_file.read_text())
@@ -473,8 +499,8 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.router.state_file.stat().st_mode & 0o777, 0o600)
 
     def test_owner_pick_changes_existing_match(self):
-        self.write_apps([self.claude.app(), self.chatgpt.app()])
-        self.needs()
+        self.write_apps([self.claude.app(local=True), self.chatgpt.app()])
+        self.assertEqual(self.needs()["route"]["chosen"], "match")
         self.assertEqual(self.approve()[1]["route"]["chosen"], "owner-pick")
         self.assertEqual(self.infer()[1][-1]["chosen"], "owner-pick")
 
@@ -498,9 +524,10 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.infer({"X-Wizard-Override": token})[1][-1]["type"], "done")
 
     def test_tested_on_update_rematches_exact_model(self):
+        self.write_apps([self.claude.app(local=True), self.chatgpt.app(local=True)])
         self.needs()
         self.need["tested_on"] = "gpt-standard"
-        self.write_apps([self.claude.app(), self.chatgpt.app()])
+        self.write_apps([self.claude.app(local=True), self.chatgpt.app(local=True)])
         self.assertEqual(self.infer()[1][-1]["provider"], "chatgpt")
         self.assertEqual(self.needs()["route"]["chosen"], "match")
 
@@ -512,6 +539,7 @@ class RouterTests(unittest.TestCase):
     def test_agent_binding_passed_through_without_agent_dependency(self):
         self.app["agent_binding"] = {"required": True, "purpose": "Where recaps go"}
         self.write_apps([self.claude.app()])
+        self.pick()
         self.assertEqual(self.request("/v1/needs")[1]["agent_binding"], self.app["agent_binding"])
         self.assertEqual(self.infer()[1][-1]["type"], "done")
 
@@ -569,6 +597,77 @@ class RouterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Router(self.apps_file, self.root / "data", self.grants_file)
 
+    # DECISIONS #118 / humanitylabs-org/wizard-os#1617: only an owner action sets a route to a cloud provider.
+    def test_cloud_tested_model_needs_owner_until_owner_approves(self):
+        need = self.needs()
+        self.assertEqual(need["status"], "needs_owner")
+        self.assertIsNone(need["route"])
+        self.assertEqual((need["offered"]["provider"], need["offered"]["model"]), ("claude", "claude-sonnet"))
+        self.assertFalse(need["offered"]["standing_in"])
+        self.assertEqual(self.router.routes()["routes"], [])
+        self.assertFalse(self.router.state_file.exists())
+        status, data = self.infer()
+        self.assertEqual((status, data["code"]), (409, "needs_owner"))
+        self.assertIn("Owner action is required", data["message"])
+        self.assertFalse(any(r["path"] == "/api/infer" for r in self.claude.requests))
+        self.assertEqual(self.pick()["route"]["chosen"], "owner-pick")
+        self.assertEqual(self.infer()[1][-1]["provider"], "claude")
+        saved = json.loads(self.router.state_file.read_text())["routes"]["reader/ask"]
+        self.assertEqual((saved["provider"], saved["chosen"]), ("claude", "owner-pick"))
+
+    def test_cloud_tested_model_one_run_override_still_works(self):
+        token = self.approve("claude", "claude-sonnet", scope="run")[1]["override"]
+        self.assertEqual(self.infer({"X-Wizard-Override": token})[1][-1]["chosen"], "owner-pick")
+        self.assertEqual(self.infer()[1]["code"], "needs_owner")
+        self.assertEqual(self.router.routes()["routes"], [])
+
+    def test_silent_match_saved_by_older_router_is_dropped(self):
+        self.router.state_file.parent.mkdir()
+        old = {"app": "reader", "feature": "ask", "provider": "claude", "model": "claude-sonnet",
+               "tested_on": "claude-sonnet", "chosen": "match", "at": 1}
+        atomic_json(self.router.state_file, {"schema": 1, "routes": {"reader/ask": old}, "services": {}, "provider_order": []})
+        router = Router(self.apps_file, self.root / "data", self.grants_file, timeout=1)
+        need = router.needs("reader")["models"][0]
+        self.assertEqual((need["status"], need["route"], need["offered"]["model"]), ("needs_owner", None, "claude-sonnet"))
+        self.assertEqual(json.loads(router.state_file.read_text())["routes"], {})
+        with self.assertRaises(Fault) as raised:
+            router.prepare_run("reader", "ask", {"messages": []})
+        self.assertEqual(raised.exception.code, "needs_owner")
+        # The owner's own picks are kept.
+        for chosen in ("owner-pick", "owner-swap"):
+            atomic_json(router.state_file, {"schema": 1, "routes": {"reader/ask": dict(old, chosen=chosen)}, "services": {}, "provider_order": []})
+            router = Router(self.apps_file, self.root / "data", self.grants_file, timeout=1)
+            self.assertEqual(router.needs("reader")["models"][0]["status"], "ready")
+
+    def test_local_provider_still_auto_matches(self):
+        self.write_apps([self.claude.app(local=True)])
+        need = self.needs()
+        self.assertEqual((need["status"], need["route"]["chosen"]), ("ready", "match"))
+        self.assertEqual(self.infer()[1][-1]["chosen"], "match")
+        # A match to a provider that is later no longer marked local is dropped, not used.
+        self.write_apps([self.claude.app()])
+        self.assertEqual(self.needs()["status"], "needs_owner")
+        self.assertEqual(self.router.routes()["routes"], [])
+        for flag in (False, "true", 1):
+            with self.subTest(local=flag):
+                self.write_apps([self.claude.app(local=flag)])
+                self.assertEqual(self.needs()["status"], "needs_owner")
+
+    def test_cloud_tested_model_offered_before_local_swap(self):
+        local = self.provider("ollama", [model("llama-local", abilities=["web_search"])])
+        self.write_apps([local.app(local=True), self.claude.app()])
+        need = self.needs()
+        self.assertEqual((need["status"], need["offered"]["model"]), ("needs_owner", "claude-sonnet"))
+        self.assertFalse(any(r["path"] == "/api/infer" for r in self.claude.requests + local.requests))
+
+    def test_swap_never_with_cloud_tested_model_needs_owner_not_blocked(self):
+        self.need["swap"] = "never"
+        self.write_apps([self.claude.app(), self.chatgpt.app()])
+        need = self.needs()
+        self.assertEqual((need["status"], need["offered"]["model"]), ("needs_owner", "claude-sonnet"))
+        self.assertEqual(self.approve()[0], 409)
+        self.pick()
+        self.assertEqual(self.infer()[1][-1]["model"], "claude-sonnet")
 
     def test_owner_needs_for_installed_app_and_route_after_approval(self):
         self.write_apps([self.chatgpt.app()])
