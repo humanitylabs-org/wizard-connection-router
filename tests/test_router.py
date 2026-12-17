@@ -396,6 +396,30 @@ class RouterTests(unittest.TestCase):
         self.write_apps([self.claude.app(), self.chatgpt.app(private=False)])
         self.assertEqual(self.infer()[1]["code"], "blocked")
 
+    def test_private_data_runs_on_a_standard_store_attested_relay_provider(self):
+        # wizard-tinfoil's registry entry as the App Manager writes it: no owner `private` mark, `source: standard`,
+        # and its wizard.md's private_inference block.
+        self.need["private_data"] = True
+        fake = self.provider("wizard-tinfoil", [model("kimi-k3", abilities=["web_search"])])
+        tinfoil = dict(fake.app(), provides=["ai-connection", "tinfoil-api-key", "private-inference"],
+                       source="standard", private_inference={"kind": "attested-relay", "client": "tinfoil",
+                                                             "relay_port": 8090})
+        del tinfoil["private"]
+        self.write_apps([self.claude.app(), tinfoil])
+        self.assertEqual(self.needs()["offered"]["provider"], "wizard-tinfoil")
+        self.assertEqual(self.approve("wizard-tinfoil", "kimi-k3")[0], 200)
+        status, events = self.infer()
+        self.assertEqual(status, 200)
+        self.assertEqual(events[-1]["provider"], "wizard-tinfoil")
+        # No recorded source, an app the owner installed from elsewhere, or another kind: not private (fails closed).
+        no_source = dict(tinfoil)
+        del no_source["source"]
+        for app in (no_source, dict(tinfoil, source="owner-private"),
+                    dict(tinfoil, private_inference={"kind": "self-declared"}),
+                    dict(tinfoil, private_inference="attested-relay")):
+            self.write_apps([self.claude.app(), app])
+            self.assertEqual(self.infer()[1]["code"], "blocked")
+
     def test_missing_abilities_excludes_offers_and_blocks_existing(self):
         self.claude.models[0]["abilities"] = []
         self.assertEqual(self.needs()["status"], "needs_owner")
