@@ -323,8 +323,8 @@ class Router:
         if app.get("private") is True:
             return True
         pi = app.get("private_inference")
-        return (isinstance(pi, dict) and pi.get("kind") == "attested-relay" and
-                app.get("source", "standard") == "standard")
+        # Fails closed: an entry that records no source is not taken as a Standard Store app.
+        return isinstance(pi, dict) and pi.get("kind") == "attested-relay" and app.get("source") == "standard"
 
     def eligible(self, need, p, model):
         # A realtime voice model answers only voice calls: a need without realtime_voice (text inference) never
