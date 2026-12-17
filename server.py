@@ -313,12 +313,25 @@ class Router:
                 p["error"] = "provider_error"
         return result
 
+    @staticmethod
+    def private_provider(app):
+        """True when a provider may run `private_data: true` features: the owner marked it `private: true` in the
+        registry, or it is a Standard Store app (reviewed, not self-installed) whose wizard.md declares
+        `private_inference.kind: attested-relay`, i.e. it calls its model only through a client that verifies the
+        enclave first (Tinfoil), so its operator cannot read the data (DECISIONS no. 118). A provider that only
+        says it is private in its own answers never counts."""
+        if app.get("private") is True:
+            return True
+        pi = app.get("private_inference")
+        return (isinstance(pi, dict) and pi.get("kind") == "attested-relay" and
+                app.get("source", "standard") == "standard")
+
     def eligible(self, need, p, model):
         # A realtime voice model answers only voice calls: a need without realtime_voice (text inference) never
         # routes to one, because its provider's /api/infer refuses voice models.
         voice = REALTIME in model.get("abilities", [])
         return (p["status"] == "connected" and
-                (not need.get("private_data") or p["app"].get("private") is True) and
+                (not need.get("private_data") or self.private_provider(p["app"])) and
                 set(need.get("abilities", [])) <= set(model.get("abilities", [])) and
                 voice == (REALTIME in need.get("abilities", [])))
 

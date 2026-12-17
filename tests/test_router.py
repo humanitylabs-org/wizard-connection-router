@@ -396,6 +396,27 @@ class RouterTests(unittest.TestCase):
         self.write_apps([self.claude.app(), self.chatgpt.app(private=False)])
         self.assertEqual(self.infer()[1]["code"], "blocked")
 
+    def test_private_data_runs_on_a_standard_store_attested_relay_provider(self):
+        # Tinfoil's registry entry: no owner `private` mark, but its wizard.md declares an attested relay.
+        self.need["private_data"] = True
+        relay = {"kind": "attested-relay", "client": "tinfoil"}
+        tinfoil = dict(self.chatgpt.app(), private_inference=relay, source="standard")
+        del tinfoil["private"]
+        self.write_apps([self.claude.app(), tinfoil])
+        self.assertEqual(self.needs()["offered"]["provider"], "chatgpt")
+        self.assertEqual(self.approve()[0], 200)
+        status, events = self.infer()
+        self.assertEqual(status, 200)
+        self.assertEqual(events[-1]["provider"], "chatgpt")
+        # The same declaration from an app the owner installed from elsewhere, or another kind, is not enough.
+        for app in (dict(tinfoil, source="owner-private"), dict(tinfoil, private_inference={"kind": "self-declared"}),
+                    dict(tinfoil, private_inference="attested-relay")):
+            self.write_apps([self.claude.app(), app])
+            self.assertEqual(self.infer()[1]["code"], "blocked")
+        # A plain cloud provider still never gets private data.
+        self.write_apps([self.claude.app(), self.chatgpt.app()])
+        self.assertEqual(self.infer()[1]["code"], "blocked")
+
     def test_missing_abilities_excludes_offers_and_blocks_existing(self):
         self.claude.models[0]["abilities"] = []
         self.assertEqual(self.needs()["status"], "needs_owner")

@@ -139,8 +139,10 @@ owner authority. No agent-facing tool can approve a swap.
    marked `standing_in`; actual model tier remains in completion provenance.
 3. `swap: never` is `needs_owner` offering only its tested model, and `blocked`
    with no offer until its tested model is connected.
-4. `private_data: true` only allows provider apps marked `private: true` in the
-   owner-controlled registry. Approval never bypasses privacy or abilities.
+4. `private_data: true` only allows a private provider: one marked `private: true`
+   in the owner-controlled registry, or a Standard Store app whose wizard.md declares
+   `private_inference.kind: attested-relay` (Tinfoil: it calls its model only through
+   a client that verifies the enclave first). Approval never bypasses privacy or abilities.
 5. Once selected, nothing automatically switches provider/model, including when
    a preferred provider reconnects. A `tested_on` change invalidates only that
    feature and redoes matching. Other declaration changes are revalidated at run
@@ -175,8 +177,11 @@ This slice makes the following explicit, locally tested choices:
 - **On-box marker:** registry app `local: true` (exactly `true`) is owner-controlled
   and says the provider's models run on the box; only such a provider gets a route
   without the owner's approval. Anything else counts as a cloud provider.
-- **Private marker:** registry app `private: true` is owner-controlled. Never trust
-  a provider's self-asserted privacy flag. Reconcile with the final PR #49 shape
+- **Private marker:** registry app `private: true` is owner-controlled, and a
+  Standard Store app (registry `source: standard`, reviewed before it reaches any
+  box) with `private_inference.kind: attested-relay` counts too. Never trust a
+  provider's self-asserted privacy flag in its own answers, or the declaration from
+  an app installed from anywhere else. Reconcile with the final PR #49 shape
   before shipping real private-data traffic.
 - **Provider address:** use optional `api.internal` / `api.url`, otherwise the
   origin of `view.upstream`, `mcp.internal`, or `mcp.url`, in that order. Fixed
